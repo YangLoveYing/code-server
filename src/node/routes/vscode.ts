@@ -353,7 +353,7 @@ function injectAdditionalBuiltinExtensions(res: http.ServerResponse): void {
     try {
       config = JSON.parse(rawJson)
     } catch (err) {
-      logger.error("Failed to parse workbenchWebConfiguration JSON", err)
+      logger.error(`Failed to parse workbenchWebConfiguration JSON: ${err instanceof Error ? err.message : String(err)}`)
       return originalEnd(html, encoding, cb)
     }
 
