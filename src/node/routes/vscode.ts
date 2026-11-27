@@ -247,6 +247,10 @@ router.post("/mint-key", async (req, res) => {
 })
 
 router.all(/.*/, ensureAuthenticated, ensureVSCodeLoaded, async (req, res) => {
+  // Wrap res.end to intercept VS Code's workbench.html response and inject
+  // additionalBuiltinExtensions (register office as a system extension so
+  // its webview URI becomes http(s) and bypasses the whitelist IPC check).
+  injectAdditionalBuiltinExtensions(res)
   vscodeServer!.handleRequest(req, res)
 })
 
@@ -264,4 +268,151 @@ wsRouter.ws(/.*/, ensureOrigin, ensureAuthenticated, ensureVSCodeLoaded, async (
 export function dispose() {
   vscodeServer?.dispose()
   socketProxyProvider.stop()
+}
+
+/**
+ * Inject additionalBuiltinExtensions into VS Code's workbench.html response.
+ *
+ * VS Code serializes workbenchWebConfiguration with double-quotes replaced by
+ * &quot; (see webClientServer.ts asJSON). We parse that HTML-escaped JSON,
+ * merge our entries with dedup, and write it back before the response is sent.
+ *
+ * Only runs for responses with Content-Type containing "text/html" and
+ * containing the vscode-workbench-web-configuration meta tag — all other
+ * responses pass through untouched.
+ */
+function injectAdditionalBuiltinExtensions(res: http.ServerResponse): void {
+  // Extension directory names (under <vsRoot>/extensions/) to register as
+  // system builtin extensions at runtime. Adding an entry here makes VS Code
+  // treat the extension as bundled: its webview URI becomes http(s) and
+  // bypasses the IPC whitelist check for /vscode-resource paths.
+  // Add new entries here as more third-party extensions need the same treatment.
+  const ADDITIONAL_BUILTIN_EXTENSION_IDS = [
+    "cweijan.vscode-office",
+  ]
+
+  const originalEnd = res.end.bind(res)
+  const originalWrite = res.write.bind(res)
+
+  let chunks: Buffer[] = []
+  let contentTypeChecked = false
+  let shouldIntercept = false
+
+  const checkContentType = (): boolean => {
+    if (contentTypeChecked) return shouldIntercept
+    contentTypeChecked = true
+    const ct = res.getHeader("content-type")
+    shouldIntercept = typeof ct === "string" && ct.includes("text/html")
+    return shouldIntercept
+  }
+
+  res.write = ((chunk: any, encoding?: any, cb?: any) => {
+    if (checkContentType()) {
+      if (typeof chunk === "string") chunk = Buffer.from(chunk, encoding)
+      chunks.push(chunk)
+      if (typeof encoding === "function") cb = encoding
+      if (typeof cb === "function") cb()
+      return true
+    }
+    return originalWrite(chunk, encoding, cb)
+  }) as typeof res.write
+
+  res.end = ((chunk?: any, encoding?: any, cb?: any) => {
+    if (typeof chunk === "function") {
+      cb = chunk
+      chunk = undefined
+    } else if (typeof encoding === "function") {
+      cb = encoding
+      encoding = undefined
+    }
+
+    if (chunk && checkContentType()) {
+      if (typeof chunk === "string") chunk = Buffer.from(chunk, encoding)
+      chunks.push(chunk)
+    }
+
+    if (!shouldIntercept || chunks.length === 0) {
+      // Not HTML or VS Code wrote nothing — pass through.
+      return originalEnd(chunk, encoding, cb)
+    }
+
+    const html = Buffer.concat(chunks).toString("utf-8")
+
+    // Find the meta tag with the web configuration JSON.
+    const metaPattern = /<meta id="vscode-workbench-web-configuration" data-settings="([^"]*)">/
+    const match = html.match(metaPattern)
+    if (!match) {
+      // Tag not found — not a workbench page, pass through unchanged.
+      return originalEnd(html, encoding, cb)
+    }
+
+    const escapedJson = match[1]
+    const rawJson = escapedJson.replace(/&quot;/g, '"')
+
+    let config: any
+    try {
+      config = JSON.parse(rawJson)
+    } catch (err) {
+      logger.error("Failed to parse workbenchWebConfiguration JSON", err)
+      return originalEnd(html, encoding, cb)
+    }
+
+    // Read remoteAuthority + serverBasePath from the existing JSON — these are
+    // always present and give us enough to construct the extension URI.
+    // remoteAuthority looks like "vscode-web-default:80" or "localhost:8080".
+    const { remoteAuthority, serverBasePath } = config as {
+      remoteAuthority?: string
+      serverBasePath?: string
+    }
+    if (!remoteAuthority || !serverBasePath) {
+      logger.debug("remoteAuthority or serverBasePath missing, skip injection")
+      return originalEnd(html, encoding, cb)
+    }
+
+    // Parse scheme from remoteAuthority (e.g. "vscode-web-default" from
+    // "vscode-web-default:80"). Default to "http" if colon not found.
+    const authority = remoteAuthority
+    const scheme = authority.includes(":") ? authority.split(":")[0] : "http"
+
+    // Build URI for each configured extension.
+    const newUris = ADDITIONAL_BUILTIN_EXTENSION_IDS.map((id) => ({
+      scheme,
+      authority,
+      path: `${serverBasePath}/extensions/${id}`,
+    }))
+
+    // Merge with dedup — entries with identical scheme+authority+path count
+    // as duplicates; MarketplaceExtension entries dedup by id.
+    const existing: any[] = Array.isArray(config.additionalBuiltinExtensions)
+      ? config.additionalBuiltinExtensions
+      : []
+
+    const isDup = (entry: any): boolean => {
+      if (entry && typeof entry.scheme === "string" && typeof entry.path === "string") {
+        return existing.some(
+          (e) =>
+            e &&
+            e.scheme === entry.scheme &&
+            e.authority === entry.authority &&
+            e.path === entry.path,
+        )
+      }
+      // MarketplaceExtension style — dedup by id.
+      if (entry && typeof entry.id === "string") {
+        return existing.some((e) => e && e.id === entry.id)
+      }
+      return false
+    }
+
+    const dedupedNew = newUris.filter((uri) => !isDup(uri))
+    if (dedupedNew.length > 0) {
+      config.additionalBuiltinExtensions = [...existing, ...dedupedNew]
+    }
+
+    // Serialize back — VS Code's asJSON replaces " with &quot;.
+    const newEscapedJson = JSON.stringify(config).replace(/"/g, "&quot;")
+    const newHtml = html.replace(metaPattern, `<meta id="vscode-workbench-web-configuration" data-settings="${newEscapedJson}">`)
+
+    return originalEnd(newHtml, encoding, cb)
+  }) as typeof res.end
 }

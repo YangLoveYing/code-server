@@ -24,3 +24,5 @@ test/test-results
 /patches/*.diff~
 
 /data/*
+
+.trae
